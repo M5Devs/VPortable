@@ -93,24 +93,32 @@ fun TerminalCanvas(
             val firstVisible = (lines.size - maxLinesThatFit).coerceAtLeast(0)
             val visible = if (firstVisible == 0) lines else lines.subList(firstVisible, lines.size)
 
-            val maxChars = if (textPaint.measureText("M") > 0f)
-                ((size.width - paddingH * 2) / textPaint.measureText("M")).toInt().coerceAtLeast(1)
-            else Int.MAX_VALUE
+            // Save canvas state and clip to the drawable area so the
+            // platform renderer handles truncation at the pixel boundary —
+            // no character-count approximation needed.
+            nCanvas.save()
+            nCanvas.clipRect(
+                paddingH,
+                paddingV,
+                size.width - paddingH,
+                size.height - paddingV
+            )
 
             var y = paddingV + baselineFromTop
             for (line in visible) {
-                // Long lines are clipped to the viewport width so the text engine
-                // never has to shape an unbounded string.
-                val drawable = if (line.length > maxChars) line.substring(0, maxChars) else line
-                nCanvas.drawText(drawable, paddingH, y, textPaint)
+                nCanvas.drawText(line, paddingH, y, textPaint)
                 y += lineHeight
             }
 
+            nCanvas.restore()
+
             if (isCursorVisible && cursorAlpha > 0f) {
                 val lastLine = visible.lastOrNull().orEmpty()
-                val drawn = if (lastLine.length > maxChars) lastLine.substring(0, maxChars) else lastLine
+                // Measure only what's visible within the clipped width
+                val availableWidth = size.width - paddingH * 2
                 val lastBaseline = paddingV + baselineFromTop + (visible.size - 1).coerceAtLeast(0) * lineHeight
-                val cursorX = paddingH + textPaint.measureText(drawn)
+                val cursorX = (paddingH + textPaint.measureText(lastLine))
+                    .coerceAtMost(paddingH + availableWidth)
                 val cursorTop = lastBaseline + metrics.ascent
                 val cursorWidth = textPaint.measureText("M")
                 val cursorHeight = lineHeight
