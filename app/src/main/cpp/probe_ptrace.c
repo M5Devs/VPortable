@@ -643,6 +643,35 @@ static void ensure_argv0(pid_t child, uintptr_t argv_ptr, uintptr_t sh_addr, con
     }
 }
 
+// Last path component, e.g. "/bin/busybox" -> "busybox". Used to decide whether
+// an exec names a busybox applet or busybox itself.
+static const char *path_basename(const char *path) {
+    if (path == NULL) return "";
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+// True when host_path is the container's /bin/busybox, including when it is
+// reached through an applet symlink such as /usr/bin/install. Applets outside
+// /bin are relative symlinks into busybox, so exec'ing the link itself makes the
+// kernel open busybox's PT_INTERP (/lib/ld-musl-*) against the device, which
+// fails with ENOENT and surfaces as exit 127. Comparing inodes catches every
+// symlink chain without re-implementing link resolution.
+static int is_busybox_binary(const char *host_path) {
+    if (g_rootfs_dir[0] == '\0') return 0;
+    char busybox_host[2048];
+    if (snprintf(busybox_host, sizeof(busybox_host), "%s/bin/busybox", g_rootfs_dir)
+            >= (int) sizeof(busybox_host)) return 0;
+
+    struct stat busybox_st;
+    if (stat(busybox_host, &busybox_st) != 0) return 0;
+    if (!S_ISREG(busybox_st.st_mode)) return 0;
+
+    struct stat target_st;
+    if (stat(host_path, &target_st) != 0) return 0;
+    return target_st.st_dev == busybox_st.st_dev && target_st.st_ino == busybox_st.st_ino;
+}
+
 // Real Alpine binaries (/sbin/apk, /usr/bin/wget, ...) name a dynamic linker in
 // PT_INTERP ("/lib/ld-musl-aarch64.so.1") that does not exist on Android. The
 // kernel opens that interpreter itself, with no syscall of its own, so ptrace
@@ -1031,22 +1060,35 @@ int main(int argc, char *argv[]) {
                                     char full_virtual[1024] = {0};
                                     resolve_relative_or_absolute(raw_path, ps->cwd, full_virtual, sizeof(full_virtual));
 
+                                    const char *basename_virtual = path_basename(full_virtual);
+                                    // A direct busybox call ("busybox install -s /bin/")
+                                    // is not an applet: argv[1] names the applet and
+                                    // busybox does the dispatch itself, so argv must be
+                                    // left exactly as the caller built it.
+                                    int is_busybox_itself = (strcmp(basename_virtual, "busybox") == 0);
+
                                     // /bin/* are symlinks to busybox, so they
                                     // stay busybox applets. Everything else is a
                                     // real ELF whose PT_INTERP names a musl
                                     // loader the kernel opens with no syscall;
                                     // hand those to the loader explicitly.
                                     if (strncmp(full_virtual, "/bin/", 5) == 0) {
-                                        const char *applet = full_virtual + 5;
                                         char busybox_path[2048] = {0};
                                         snprintf(busybox_path, sizeof(busybox_path), "%s/libbusybox.so", native_lib_dir);
                                         uintptr_t scr = write_to_child_scratch(cur_pid, sp, busybox_path, strlen(busybox_path)+1);
                                         if (scr != 0) {
                                             SET_ARCH_ARG1(regs, scr);
-                                            ensure_argv0(cur_pid, ARCH_ARG2(regs), scr, applet);
+                                            if (!is_busybox_itself) {
+                                                ensure_argv0(cur_pid, ARCH_ARG2(regs), scr, basename_virtual);
+                                            }
                                             set_child_regs(cur_pid, &regs);
-                                            SUP_INFO("PID %d: redirected execve %s -> %s (applet=%s)",
-                                                     cur_pid, full_virtual, busybox_path, applet);
+                                            if (is_busybox_itself) {
+                                                SUP_INFO("PID %d: busybox direct call %s -> %s (argv kept)",
+                                                         cur_pid, full_virtual, busybox_path);
+                                            } else {
+                                                SUP_INFO("PID %d: redirected execve %s -> %s (applet=%s)",
+                                                         cur_pid, full_virtual, busybox_path, basename_virtual);
+                                            }
                                         }
                                     } else {
                                         char rew_path[2048] = {0};
@@ -1054,8 +1096,34 @@ int main(int argc, char *argv[]) {
                                         int resolved = resolve_vfs_path(full_virtual, rew_path, sizeof(rew_path));
                                         int redirected = 0;
                                         if (resolved && (stat(rew_path, &st) == 0 || lstat(rew_path, &st) == 0)) {
-                                            redirected = redirect_via_musl_loader(cur_pid, &regs, sp,
-                                                                                  rew_path, full_virtual);
+                                            // Applets outside /bin (/usr/bin/install and
+                                            // friends) are links into /bin/busybox. Exec'ing
+                                            // the link makes the kernel open busybox's musl
+                                            // PT_INTERP against the device and fail with
+                                            // ENOENT, which a trigger script reports as exit
+                                            // 127. Detect busybox by inode and hand it the
+                                            // applet the same way /bin/* is handled.
+                                            if (is_busybox_binary(rew_path)) {
+                                                char busybox_path[2048] = {0};
+                                                snprintf(busybox_path, sizeof(busybox_path), "%s/libbusybox.so", native_lib_dir);
+                                                uintptr_t bb_scr = write_to_child_scratch(cur_pid, sp, busybox_path, strlen(busybox_path)+1);
+                                                if (bb_scr != 0) {
+                                                    SET_ARCH_ARG1(regs, bb_scr);
+                                                    if (!is_busybox_itself) {
+                                                        ensure_argv0(cur_pid, ARCH_ARG2(regs), bb_scr, basename_virtual);
+                                                    }
+                                                    set_child_regs(cur_pid, &regs);
+                                                    redirected = 1;
+                                                    SUP_INFO("PID %d: %s is busybox, redirected execve -> %s (%s=%s)",
+                                                             cur_pid, full_virtual, busybox_path,
+                                                             is_busybox_itself ? "busybox" : "applet",
+                                                             is_busybox_itself ? "direct" : basename_virtual);
+                                                }
+                                            }
+                                            if (!redirected) {
+                                                redirected = redirect_via_musl_loader(cur_pid, &regs, sp,
+                                                                                      rew_path, full_virtual);
+                                            }
                                             if (!redirected) {
                                                 uintptr_t scr = write_to_child_scratch(cur_pid, sp, rew_path, strlen(rew_path)+1);
                                                 if (scr != 0) {

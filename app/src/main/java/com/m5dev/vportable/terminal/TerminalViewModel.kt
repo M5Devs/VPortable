@@ -137,17 +137,25 @@ class TerminalViewModel @JvmOverloads constructor(
                         if (clean.isEmpty()) return@collect
                         Log.d(TAG, "nativeRead -> ${clean.length} chars")
 
-                        // The tty echoes a delete as BS followed by an erase
-                        // sequence, and that echo routinely arrives in a later
-                        // read() than the character it erases. Applying it to the
-                        // buffer's last line keeps that cross-chunk case working;
-                        // stripping it per chunk would not.
-                        var start = 0
-                        while (start < clean.length && clean[start] == '\b') {
-                            terminalBuffer.applyBackspace()
-                            start++
+                        // Single pass: a backspace erases the character before it
+                        // whether that character arrived in this read or an earlier
+                        // one, and the text between backspaces is appended as one
+                        // run. The tty echoes a delete as BS plus an erase sequence
+                        // and that echo routinely lands in a later read than the
+                        // character it erases, so both cases have to go through the
+                        // buffer, in order and exactly once.
+                        var i = 0
+                        while (i < clean.length) {
+                            if (clean[i] == '\b') {
+                                terminalBuffer.applyBackspace()
+                                i++
+                            } else {
+                                var end = i
+                                while (end < clean.length && clean[end] != '\b') end++
+                                terminalBuffer.appendRaw(clean.substring(i, end), currentCols)
+                                i = end
+                            }
                         }
-                        terminalBuffer.appendRaw(applyBackspace(clean.substring(start)), currentCols)
 
                         // Publish only the tail. Joining a bounded number of lines
                         // keeps this O(visible) instead of O(total output).
@@ -170,31 +178,6 @@ class TerminalViewModel @JvmOverloads constructor(
                 }
             }
         }
-    }
-
-    /**
-     * Applies the erase sequence the tty echoes when a key is deleted (the
-     * terminal sends BS then CSI-erase-down). Without this the backspace was
-     * appended verbatim and the erased character stayed visible. Handles the
-     * case where the echo of a delete arrives in the same read as the character
-     * it erases; a leading backspace, whose character arrived in an earlier
-     * read, is applied to the buffer instead.
-     * Idempotent, since the result contains no backspace.
-     */
-    private fun applyBackspace(text: String): String {
-        if (text.indexOf('\b') < 0) return text
-
-        val sb = StringBuilder(text.length)
-        for (ch in text) {
-            when (ch) {
-                '\b' -> if (sb.isNotEmpty() && sb[sb.length - 1] != '\n') {
-                    sb.setLength(sb.length - 1)
-                }
-                '\u0007', '\u0000' -> Unit
-                else -> sb.append(ch)
-            }
-        }
-        return sb.toString()
     }
 
     /**
