@@ -51,6 +51,10 @@ class TerminalViewModel @JvmOverloads constructor(
     private var appliedCols = -1
     private var appliedRows = -1
 
+    // Width the buffer wraps at, kept in step with the PTY so the rows it emits
+    // are exactly as wide as the grid the shell believes it is writing to.
+    private var currentCols: Int = 80
+
     private val terminalBuffer = TerminalBuffer(maxLines = MAX_SCROLLBACK_LINES)
 
     // Single-threaded dispatcher: serialises PTY writes so keystrokes are not
@@ -66,6 +70,9 @@ class TerminalViewModel @JvmOverloads constructor(
         // width instead of 80 columns and the first prompt is not wrapped wrongly.
         val startCols = if (measuredCols > 0) measuredCols else cols
         val startRows = if (measuredRows > 0) measuredRows else rows
+        // Reads can arrive before the first resizeTerminal() call, so wrap at the
+        // width the PTY is being created with.
+        currentCols = startCols
 
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(
@@ -140,7 +147,7 @@ class TerminalViewModel @JvmOverloads constructor(
                             terminalBuffer.applyBackspace()
                             start++
                         }
-                        terminalBuffer.appendRaw(applyBackspace(clean.substring(start)))
+                        terminalBuffer.appendRaw(applyBackspace(clean.substring(start)), currentCols)
 
                         // Publish only the tail. Joining a bounded number of lines
                         // keeps this O(visible) instead of O(total output).
@@ -200,6 +207,9 @@ class TerminalViewModel @JvmOverloads constructor(
      */
     fun resizeTerminal(cols: Int, rows: Int) {
         if (cols <= 0 || rows <= 0) return
+        // Recorded before the early returns: the buffer wraps at this width even
+        // when there is no PTY yet or the ioctl would be a no-op.
+        currentCols = cols
         measuredCols = cols
         measuredRows = rows
 

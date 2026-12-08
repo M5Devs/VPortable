@@ -183,7 +183,11 @@ fun TerminalScreen(
                 24
             }
 
-            LaunchedEffect(termCols, termRows) {
+            // Keyed on isTerminalActive as well: the screen composes before the
+            // shell exists, so the first call only records the size. Re-running
+            // when the session becomes active pushes it to the PTY the moment it
+            // can accept the ioctl, before the prompt is drawn.
+            LaunchedEffect(termCols, termRows, state.isTerminalActive) {
                 viewModel.resizeTerminal(termCols, termRows)
             }
 
